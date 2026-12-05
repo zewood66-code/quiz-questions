@@ -34,6 +34,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -130,6 +131,12 @@ def write_batch(path: Path, questions: list[dict]) -> None:
 
 def write_index(index: dict, all_questions: list[dict]) -> None:
     index["updatedAt"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Empreinte du contenu de chaque lot : l'appli retélécharge un lot dès qu'il change,
+    # même si son nombre de questions reste le même (2 retirées, 2 ajoutées).
+    for batch in index.get("batches", []):
+        path = ROOT / batch["file"]
+        if path.exists():
+            batch["rev"] = zlib.crc32(path.read_bytes().replace(b"\r\n", b"\n"))
     index["categories"] = [{"id": c["id"], "name": c["name"], "icon": c["icon"]} for c in CATEGORIES]
     index["total"] = len(all_questions)
     counts: dict[str, int] = {}
@@ -279,7 +286,8 @@ class Fake(Provider):
         if "verdicts" in json.dumps(schema):
             items = re.findall(r"^#(\d+) ", prompt, flags=re.M)
             # Répond « A » à tout : seules les questions dont la bonne réponse a été mélangée en A passent.
-            return {"verdicts": [{"n": int(n), "choice": "A", "sure": True, "ambiguous": False} for n in items]}
+            return {"verdicts": [{"n": int(n), "choice": "A", "sure": True, "ambiguous": False, "fact_ok": True,
+                                  "names_ok": True} for n in items]}
         n = int(re.search(r"exactement (\d+) questions", prompt).group(1))
         out = []
         for _ in range(n):
@@ -345,8 +353,10 @@ VERIFY_SCHEMA = {
                     "choice": {"type": "STRING"},
                     "sure": {"type": "BOOLEAN"},
                     "ambiguous": {"type": "BOOLEAN"},
+                    "fact_ok": {"type": "BOOLEAN"},
+                    "names_ok": {"type": "BOOLEAN"},
                 },
-                "required": ["n", "choice", "sure", "ambiguous"],
+                "required": ["n", "choice", "sure", "ambiguous", "fact_ok", "names_ok"],
             },
         }
     },
@@ -373,7 +383,10 @@ Règles :
   populations exactes, dirigeants actuels). Les dates et palmarès passés sont acceptés.
 - Ne jamais révéler la réponse dans l'énoncé. Pas de « Laquelle de ces propositions… » ni de « Toutes ces réponses ».
 - Énoncé de {MAX_QUESTION_LEN} caractères maximum ; chaque réponse de {MAX_ANSWER_LEN} caractères maximum.
+- La question doit se comprendre seule, sans la catégorie : nomme le domaine (« au golf », « dans la série… »).
+- Noms propres exacts, dans leur forme française usuelle (« Sukarno », pas une variante déformée).
 - "fact" : une anecdote courte et exacte (1 à 2 phrases, {MAX_FACT_LEN} caractères maximum) qui complète la réponse.
+  N'invente AUCUN détail : si tu n'es pas certain d'un nom, d'une date ou d'un chiffre, ne le cite pas.
 - Orthographe et accents français corrects. Questions variées : pas deux fois le même fait.
 
 Questions déjà dans le jeu, à NE PAS reproduire ni reformuler :
@@ -385,12 +398,17 @@ def verification_prompt(items: list[tuple[int, dict, list[str]]]) -> str:
     blocks = []
     for n, q, shuffled in items:
         choices = "  ".join(f"{letter}) {a}" for letter, a in zip("ABCD", shuffled))
-        blocks.append(f"#{n} {q['q']}\n   {choices}")
+        fact = f"\n   Anecdote : {q['fact']}" if q.get("fact") else "\n   Anecdote : (aucune)"
+        blocks.append(f"#{n} {q['q']}\n   {choices}{fact}")
     return (
-        "Tu es l'arbitre d'un jeu de quiz. Pour chaque question, donne la lettre de la seule bonne réponse.\n"
+        "Tu es l'arbitre exigeant d'un jeu de quiz. Pour chaque question, donne la lettre de la seule bonne réponse.\n"
         "- \"sure\" : true seulement si tu es certain que c'est exact (fait vérifiable).\n"
-        "- \"ambiguous\" : true si plusieurs réponses peuvent être défendues, si la question est mal posée, "
-        "si elle dépend de l'actualité, ou si aucune réponse n'est juste.\n\n"
+        "- \"ambiguous\" : true si plusieurs réponses peuvent être défendues, si la question est mal posée "
+        "ou incompréhensible sans contexte, si elle dépend de l'actualité, ou si aucune réponse n'est juste.\n"
+        "- \"fact_ok\" : false si l'anecdote contient la moindre erreur ou invention (nom, date, lieu, chiffre) "
+        "ou un fait douteux ; true si elle est exacte ou absente.\n"
+        "- \"names_ok\" : false si un nom propre (personne, œuvre, lieu) est mal orthographié ou déformé "
+        "dans la question, les réponses ou l'anecdote.\n\n"
         + "\n\n".join(blocks)
     )
 
@@ -437,7 +455,8 @@ def verify(verifier: Provider, candidates: list[dict]) -> list[dict]:
         letter = str(v.get("choice", "")).strip().upper()[:1]
         if letter not in "ABCD" or not letter:
             continue
-        if shuffled["ABCD".index(letter)] == q["answers"][0] and v.get("sure") and not v.get("ambiguous"):
+        right = shuffled["ABCD".index(letter)] == q["answers"][0]
+        if right and v.get("sure") and not v.get("ambiguous") and v.get("fact_ok", True) and v.get("names_ok", True):
             kept.append(q)
     return kept
 
@@ -517,7 +536,7 @@ def run(args) -> int:
         if kept:
             save(index, existing, added, kept)
             if args.publish:
-                publish(f"Questions : +{len(kept)} {cat['name']}")
+                publish(f"Questions : +{len(kept)} {cat['name']}", paths=("index.json", "batches", "tools/audited.txt"))
 
     print("Bilan : " + ", ".join(f"{k} {v}" for k, v in stats.items()), flush=True)
     if not added:
@@ -538,14 +557,18 @@ def save(index: dict, existing: list[dict], added: list[dict], new: list[dict]) 
     batches.append({"file": rel, "count": len(current) + len(new)})
     index["batches"] = batches
     write_index(index, existing + added)
+    # Vérifiées avec le contrôle complet : la relecture (audit_questions.py) n'a pas à les repayer.
+    audited_path = ROOT / "tools" / "audited.txt"
+    audited = set(audited_path.read_text(encoding="utf-8").split()) if audited_path.exists() else set()
+    audited_path.write_text("\n".join(sorted(audited | {q["id"] for q in new})) + "\n", encoding="utf-8")
 
 
-def publish(message: str) -> None:
+def publish(message: str, paths: tuple[str, ...] = ("index.json", "batches")) -> None:
     """Commit + push immédiat (dans la GitHub Action). Un échec n'arrête pas la génération."""
     def git(*a: str) -> int:
         return subprocess.run(["git", *a], cwd=ROOT).returncode
 
-    git("add", "index.json", "batches")
+    git("add", *paths)
     if git("commit", "-q", "-m", message) != 0:
         return
     for _ in range(3):

@@ -33,6 +33,14 @@ jobs:
         with:
           python-version: "3.13"
 
+      # Relecture des questions plus anciennes avec le contrôle complet (anecdote, noms propres).
+      - name: Relire les anciennes questions
+        if: env.GEMINI_API_KEY != '' || env.MISTRAL_API_KEY != ''
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          python tools/audit_questions.py --publish --max 200
+
       # Chaque catégorie est publiée dès qu'elle est prête (--publish) : une coupure ne perd rien.
       # Les catégories les moins fournies passent en premier ; quota du jour atteint = arrêt propre.
       - name: Générer, vérifier et publier au fil de l'eau
@@ -55,7 +63,7 @@ jobs:
           if [ -z "$(git status --porcelain)" ]; then echo "Rien de nouveau."; exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add index.json batches
+          git add index.json batches tools/audited.txt
           git commit -m "Nouvelles questions $(date -u +%F)"
           for i in 1 2 3; do git pull --rebase && git push && exit 0; sleep 5; done
           exit 1

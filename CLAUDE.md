@@ -27,6 +27,12 @@ Public question pool for the Quiz Party Fire TV app (source: `D:\projet claude\j
   - Calls are spaced 15 s apart. Gemini falls back to `gemini-flash-lite-latest` when the main model keeps answering 503/429.
   - When the daily quota is exhausted, the run stops cleanly and resumes the next night.
 
+- `tools/audit_questions.py`: re-checks LLM questions from dated batches with the full verification and removes failures (deleted from the batch, id added to `removed`).
+  - The full verification checks the right answer found blind, no ambiguity, a correct anecdote (`fact_ok`) and correctly spelled names (`names_ok`).
+  - Checked ids go to `tools/audited.txt`. The generator also writes there, so fresh questions are never re-checked.
+  - It runs at the start of the nightly workflow (`--max 200`).
+- Every batch in `index.json` has a `rev` (crc32 of its LF-normalized content). The app (≥ 0.2.0) re-downloads a batch when its `rev` changes; older APKs compare `count`.
+
 ## Removing a bad question
 
 Delete its line from the batch, fix the batch `count` in `index.json`, and add its id to `removed` (devices that already imported it delete it on their next sync, and the generator will never re-add it).
