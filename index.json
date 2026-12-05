@@ -1,6 +1,6 @@
 {
  "version": 1,
- "updatedAt": "2026-12-05T17:32:59Z",
+ "updatedAt": "2026-12-05T17:43:20Z",
  "categories": [
   {
    "id": "culture",
@@ -71,17 +71,21 @@
   {
    "file": "batches/wikidata.json",
    "count": 2052
+  },
+  {
+   "file": "batches/2026-12-05.json",
+   "count": 12
   }
  ],
  "removed": [],
- "total": 2148,
+ "total": 2160,
  "counts": {
   "arts": 473,
   "cinema": 534,
   "culture": 190,
   "enfants": 8,
   "france": 296,
-  "gastro": 8,
+  "gastro": 20,
   "geo": 364,
   "histoire": 8,
   "musique": 8,
