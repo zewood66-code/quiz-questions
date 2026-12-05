@@ -28,6 +28,7 @@ import json
 import os
 import random
 import re
+import subprocess
 import sys
 import time
 import unicodedata
@@ -45,7 +46,7 @@ BATCHES = ROOT / "batches"
 MAX_QUESTION_LEN = 180  # lisible sur une TV en 2-3 lignes
 MAX_ANSWER_LEN = 60
 MAX_FACT_LEN = 260
-MIN_INTERVAL = float(os.environ.get("LLM_MIN_INTERVAL", "6"))  # secondes entre deux appels (quotas gratuits)
+MIN_INTERVAL = float(os.environ.get("LLM_MIN_INTERVAL", "15"))  # secondes entre deux appels (quotas gratuits)
 
 DIFFICULTY_TEXT = (
     "Niveaux : 1 = facile, connu de presque tout le monde ; "
@@ -159,29 +160,36 @@ class Provider:
             time.sleep(wait)
         Provider._last_call = time.monotonic()
 
-    def _post(self, url: str, body: dict, headers: dict) -> dict:
+    def _post(self, url: str, body: dict, headers: dict, attempts: int = 4) -> dict:
         data = json.dumps(body).encode("utf-8")
-        delay = 20.0
-        for attempt in range(5):
+        delay = 30.0
+        for attempt in range(attempts):
             self._throttle()
             req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", **headers})
             try:
                 with urllib.request.urlopen(req, timeout=180) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
-                detail = e.read().decode("utf-8", "replace")[:300]
-                if e.code in (429, 500, 502, 503, 504) and attempt < 4:
+                detail = e.read().decode("utf-8", "replace")[:1500]
+                # Quota du jour épuisé : inutile d'insister, on s'arrête en gardant ce qui est fait.
+                if e.code == 429 and re.search(r"per ?day|PerDay|daily", detail, flags=re.I):
+                    raise QuotaExhausted(f"{self.name} : quota du jour atteint") from e
+                if e.code in (429, 500, 502, 503, 504) and attempt < attempts - 1:
                     print(f"  [{self.name}] HTTP {e.code}, nouvel essai dans {delay:.0f} s", flush=True)
                     time.sleep(delay)
                     delay *= 2
                     continue
-                raise LlmError(f"{self.name} HTTP {e.code}: {detail}") from e
+                raise LlmError(f"{self.name} HTTP {e.code}: {detail[:300]}") from e
             except (urllib.error.URLError, TimeoutError) as e:
-                if attempt < 4:
+                if attempt < attempts - 1:
                     time.sleep(delay)
                     continue
                 raise LlmError(f"{self.name}: {e}") from e
         raise LlmError(f"{self.name}: échec après plusieurs essais")
+
+
+class QuotaExhausted(LlmError):
+    pass
 
 
 def _strip_fences(text: str) -> str:
@@ -197,10 +205,13 @@ class Gemini(Provider):
 
     def __init__(self, key: str):
         self.key = key
-        self.model = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
+        # Modèle principal, puis un modèle plus léger quand le premier est saturé (HTTP 503/429 répétés).
+        self.models = [
+            os.environ.get("GEMINI_MODEL", "gemini-flash-latest"),
+            os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-flash-lite-latest"),
+        ]
 
     def ask_json(self, prompt, schema, temperature):
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
         body = {
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": {
@@ -209,7 +220,20 @@ class Gemini(Provider):
                 "responseSchema": schema,
             },
         }
-        resp = self._post(url, body, {"x-goog-api-key": self.key})
+        resp = None
+        for i, model in enumerate(self.models):
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            try:
+                resp = self._post(url, body, {"x-goog-api-key": self.key}, attempts=3)
+                break
+            except QuotaExhausted:
+                if i == len(self.models) - 1:
+                    raise
+                print(f"  [gemini] quota du jour atteint pour {model}, essai avec {self.models[i + 1]}", flush=True)
+            except LlmError:
+                if i == len(self.models) - 1:
+                    raise
+                print(f"  [gemini] {model} indisponible, essai avec {self.models[i + 1]}", flush=True)
         try:
             parts = resp["candidates"][0]["content"]["parts"]
             text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
@@ -439,64 +463,96 @@ def run(args) -> int:
 
     added: list[dict] = []
     stats = {"proposées": 0, "invalides": 0, "doublons": 0, "rejetées": 0, "gardées": 0}
-    for _ in range(args.rounds):
-        for cat_id in cat_ids:
-            cat = BY_ID[cat_id]
-            theme = random.choice(cat["themes"])
-            pool = by_cat.get(cat_id, [])
-            avoid = [q["q"] for q in random.sample(pool, min(len(pool), args.avoid))]
-            print(f"- {cat['name']} / {theme}", flush=True)
-            try:
-                raw = generator.ask_json(generation_prompt(cat, theme, args.per_category, avoid), GEN_SCHEMA, 0.9)
-            except LlmError as e:
-                print(f"  génération impossible : {e}", flush=True)
+    steps = args.rounds * len(cat_ids)
+    fixed_order = [c for _ in range(args.rounds) for c in cat_ids]
+    for step in range(steps):
+        if args.order == "balance":
+            # La catégorie la moins fournie d'abord (à égalité, au hasard) : musique et sport avant le cinéma.
+            cat_id = min(cat_ids, key=lambda c: (len(by_cat.get(c, [])), random.random()))
+        else:
+            cat_id = fixed_order[step]
+        cat = BY_ID[cat_id]
+        theme = random.choice(cat["themes"])
+        pool = by_cat.get(cat_id, [])
+        avoid = [q["q"] for q in random.sample(pool, min(len(pool), args.avoid))]
+        print(f"- [{step + 1}/{steps}] {cat['name']} ({len(pool)} questions) / {theme}", flush=True)
+        try:
+            raw = generator.ask_json(generation_prompt(cat, theme, args.per_category, avoid), GEN_SCHEMA, 0.9)
+        except QuotaExhausted as e:
+            print(f"  {e} : arrêt, la suite au prochain passage.", flush=True)
+            break
+        except LlmError as e:
+            print(f"  génération impossible : {e}", flush=True)
+            continue
+        raw_list = raw.get("questions", []) if isinstance(raw, dict) else []
+        stats["proposées"] += len(raw_list)
+        candidates = []
+        for r in raw_list:
+            c = clean_candidate(r, cat_id) if isinstance(r, dict) else None
+            if c is None:
+                stats["invalides"] += 1
                 continue
-            raw_list = raw.get("questions", []) if isinstance(raw, dict) else []
-            stats["proposées"] += len(raw_list)
-            candidates = []
-            for r in raw_list:
-                c = clean_candidate(r, cat_id) if isinstance(r, dict) else None
-                if c is None:
-                    stats["invalides"] += 1
-                    continue
-                if c["id"] in known_ids or is_duplicate(c, pool + candidates):
-                    stats["doublons"] += 1
-                    continue
-                c["_tokens"] = tokens(c["q"])
-                candidates.append(c)
-            try:
-                kept = verify(verifier, candidates)
-            except LlmError as e:
-                print(f"  vérification impossible, questions écartées : {e}", flush=True)
-                kept = []
-            stats["rejetées"] += len(candidates) - len(kept)
-            stats["gardées"] += len(kept)
-            print(f"  {len(raw_list)} proposées, {len(candidates)} nouvelles, {len(kept)} validées", flush=True)
-            for q in kept:
-                known_ids.add(q["id"])
-                pool.append(q)
-                added.append(q)
-            by_cat[cat_id] = pool
+            if c["id"] in known_ids or is_duplicate(c, pool + candidates):
+                stats["doublons"] += 1
+                continue
+            c["_tokens"] = tokens(c["q"])
+            candidates.append(c)
+        try:
+            kept = verify(verifier, candidates)
+        except QuotaExhausted as e:
+            print(f"  {e} : arrêt, la suite au prochain passage.", flush=True)
+            break
+        except LlmError as e:
+            print(f"  vérification impossible, questions écartées : {e}", flush=True)
+            kept = []
+        stats["rejetées"] += len(candidates) - len(kept)
+        stats["gardées"] += len(kept)
+        print(f"  {len(raw_list)} proposées, {len(candidates)} nouvelles, {len(kept)} validées", flush=True)
+        for q in kept:
+            known_ids.add(q["id"])
+            pool.append(q)
+            added.append(q)
+        by_cat[cat_id] = pool
+        # Au fil de l'eau : chaque catégorie est enregistrée (et publiée) dès qu'elle est prête.
+        if kept:
+            save(index, existing, added, kept)
+            if args.publish:
+                publish(f"Questions : +{len(kept)} {cat['name']}")
 
     print("Bilan : " + ", ".join(f"{k} {v}" for k, v in stats.items()), flush=True)
     if not added:
         print("Aucune nouvelle question.")
         return 0 if stats["proposées"] or args.fake else 1
+    print(f"{len(added)} questions ajoutées (total {index['total']}).")
+    return 0
 
-    def public(q: dict) -> dict:
-        return {k: v for k, v in q.items() if not k.startswith("_")}
 
+def save(index: dict, existing: list[dict], added: list[dict], new: list[dict]) -> None:
+    """Ajoute les nouvelles questions au lot du jour et met index.json à jour."""
     today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
     rel = f"batches/{today}.json"
     path = ROOT / rel
     current = json.loads(path.read_text(encoding="utf-8"))["questions"] if path.exists() else []
-    write_batch(path, current + [public(q) for q in added])
+    write_batch(path, current + [{k: v for k, v in q.items() if not k.startswith("_")} for q in new])
     batches = [b for b in index.get("batches", []) if b["file"] != rel]
-    batches.append({"file": rel, "count": len(current) + len(added)})
+    batches.append({"file": rel, "count": len(current) + len(new)})
     index["batches"] = batches
     write_index(index, existing + added)
-    print(f"{len(added)} questions ajoutées dans {rel} (total {index['total']}).")
-    return 0
+
+
+def publish(message: str) -> None:
+    """Commit + push immédiat (dans la GitHub Action). Un échec n'arrête pas la génération."""
+    def git(*a: str) -> int:
+        return subprocess.run(["git", *a], cwd=ROOT).returncode
+
+    git("add", "index.json", "batches")
+    if git("commit", "-q", "-m", message) != 0:
+        return
+    for _ in range(3):
+        if git("pull", "-q", "--rebase") == 0 and git("push", "-q") == 0:
+            return
+        time.sleep(5)
+    print("  publication impossible pour l'instant, nouvel essai à la prochaine catégorie", flush=True)
 
 
 def main() -> int:
@@ -508,6 +564,9 @@ def main() -> int:
     p.add_argument("--categories", default="", help="ids séparés par des virgules (défaut : toutes)")
     p.add_argument("--avoid", type=int, default=60, help="questions existantes montrées à l'IA pour éviter les redites")
     p.add_argument("--fake", action="store_true", help="fournisseur factice, sans réseau")
+    p.add_argument("--order", choices=["balance", "fixed"], default="balance",
+                   help="balance : la catégorie la moins fournie d'abord ; fixed : toutes à tour de rôle")
+    p.add_argument("--publish", action="store_true", help="commit + push après chaque catégorie (GitHub Action)")
     return run(p.parse_args())
 
 

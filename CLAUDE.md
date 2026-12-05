@@ -21,7 +21,11 @@ Public question pool for the Quiz Party Fire TV app (source: `D:\projet claude\j
   - Paintings go through P800 (notable work): the full painting class times out on WDQS.
   - On Windows, Python's SSL store rejects WDQS here, so it falls back to `curl`.
   - `.github/workflows/wikidata.yml` reruns it monthly.
-- `.github/workflows/generate.yml`: nightly run (2 rounds × 12 categories × 12 questions asked), commits `index.json` and `batches/`. Without a key secret it only prints a warning.
+- `.github/workflows/generate.yml`: nightly run of 2 × 12 steps, asking 12 questions per step. Without a key secret it only prints a warning.
+  - `--order balance` (the default) picks the category with the fewest questions at each step.
+  - `--publish` saves and commits/pushes after every category, so a cancelled or timed-out run loses nothing.
+  - Calls are spaced 15 s apart. Gemini falls back to `gemini-flash-lite-latest` when the main model keeps answering 503/429.
+  - When the daily quota is exhausted, the run stops cleanly and resumes the next night.
 
 ## Removing a bad question
 
