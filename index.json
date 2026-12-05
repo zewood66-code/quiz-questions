@@ -1,6 +1,6 @@
 {
  "version": 1,
- "updatedAt": "2026-12-05T18:00:54Z",
+ "updatedAt": "2026-12-05T18:01:54Z",
  "categories": [
   {
    "id": "culture",
@@ -74,11 +74,11 @@
   },
   {
    "file": "batches/2026-12-05.json",
-   "count": 168
+   "count": 180
   }
  ],
  "removed": [],
- "total": 2316,
+ "total": 2328,
  "counts": {
   "arts": 473,
   "cinema": 534,
@@ -87,7 +87,7 @@
   "france": 296,
   "gastro": 43,
   "geo": 364,
-  "histoire": 32,
+  "histoire": 44,
   "musique": 35,
   "sciences": 243,
   "sport": 32,
