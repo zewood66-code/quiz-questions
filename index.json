@@ -1,0 +1,88 @@
+{
+ "version": 1,
+ "updatedAt": "2026-12-05T16:18:03Z",
+ "categories": [
+  {
+   "id": "culture",
+   "name": "Culture générale",
+   "icon": "💡"
+  },
+  {
+   "id": "histoire",
+   "name": "Histoire",
+   "icon": "🏰"
+  },
+  {
+   "id": "geo",
+   "name": "Géographie",
+   "icon": "🌍"
+  },
+  {
+   "id": "sciences",
+   "name": "Sciences & nature",
+   "icon": "🔬"
+  },
+  {
+   "id": "cinema",
+   "name": "Cinéma & séries",
+   "icon": "🎬"
+  },
+  {
+   "id": "musique",
+   "name": "Musique",
+   "icon": "🎵"
+  },
+  {
+   "id": "sport",
+   "name": "Sport",
+   "icon": "⚽"
+  },
+  {
+   "id": "arts",
+   "name": "Arts & littérature",
+   "icon": "🎨"
+  },
+  {
+   "id": "gastro",
+   "name": "Gastronomie",
+   "icon": "🧀"
+  },
+  {
+   "id": "tech",
+   "name": "Jeux vidéo & tech",
+   "icon": "🎮"
+  },
+  {
+   "id": "france",
+   "name": "France",
+   "icon": "🐓"
+  },
+  {
+   "id": "enfants",
+   "name": "Spécial enfants",
+   "icon": "🎈"
+  }
+ ],
+ "batches": [
+  {
+   "file": "batches/manuel.json",
+   "count": 96
+  }
+ ],
+ "removed": [],
+ "total": 96,
+ "counts": {
+  "arts": 8,
+  "cinema": 8,
+  "culture": 8,
+  "enfants": 8,
+  "france": 8,
+  "gastro": 8,
+  "geo": 8,
+  "histoire": 8,
+  "musique": 8,
+  "sciences": 8,
+  "sport": 8,
+  "tech": 8
+ }
+}

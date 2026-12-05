@@ -1,0 +1,515 @@
+#!/usr/bin/env python3
+"""Génère de nouvelles questions de quiz en français avec une IA gratuite et les ajoute au dépôt.
+
+Fournisseurs (offres gratuites) :
+  - Google Gemini   : variable GEMINI_API_KEY  (modèle : GEMINI_MODEL, défaut gemini-flash-latest)
+  - Mistral         : variable MISTRAL_API_KEY (modèle : MISTRAL_MODEL, défaut mistral-small-latest)
+Le premier disponible génère, et la vérification passe de préférence par l'autre (avis indépendant).
+
+Pipeline pour chaque catégorie :
+  1. un sous-thème tiré au hasard + un échantillon de questions existantes à ne pas répéter ;
+  2. l'IA propose des questions (QCM à 4 réponses, la bonne en premier, 3 niveaux) ;
+  3. contrôle de forme et suppression des doublons (texte normalisé + ressemblance) ;
+  4. vérification : l'IA répond aux questions sans connaître la réponse ; on ne garde que
+     celles où elle retrouve la bonne réponse avec certitude et sans ambiguïté.
+Les questions retenues vont dans batches/AAAA-MM-JJ.json et index.json est mis à jour.
+
+Usage :
+  python tools/generate_questions.py [--per-category 10] [--rounds 1] [--categories histoire,geo]
+  python tools/generate_questions.py --fake      # sans IA, pour tester la mécanique
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import random
+import re
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from categories import BY_ID, CATEGORIES  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+INDEX = ROOT / "index.json"
+BATCHES = ROOT / "batches"
+
+MAX_QUESTION_LEN = 180  # lisible sur une TV en 2-3 lignes
+MAX_ANSWER_LEN = 60
+MAX_FACT_LEN = 260
+MIN_INTERVAL = float(os.environ.get("LLM_MIN_INTERVAL", "6"))  # secondes entre deux appels (quotas gratuits)
+
+DIFFICULTY_TEXT = (
+    "Niveaux : 1 = facile, connu de presque tout le monde ; "
+    "2 = moyen, demande une bonne culture générale ; "
+    "3 = difficile, pour les connaisseurs du sujet (mais la réponse doit rester vérifiable)."
+)
+KIDS_DIFFICULTY_TEXT = (
+    "Public : des enfants de 6 à 12 ans. Niveaux : 1 = facile pour un enfant de 6 ans ; "
+    "2 = pour un enfant de 9 ans ; 3 = pour un enfant de 12 ans. Vocabulaire simple."
+)
+
+
+# ---------------------------------------------------------------------------------------------
+# Normalisation, identifiants, doublons
+# ---------------------------------------------------------------------------------------------
+
+STOP_WORDS = set(
+    "le la les l un une des de du d a au aux et ou en dans sur pour par avec est sont qui que quel quelle "
+    "quels quelles quoi comment combien ce cette ces son sa ses il elle on s se t y ne pas plus".split()
+)
+
+
+def normalize(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text.lower())
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return text.strip()
+
+
+def tokens(text: str) -> set[str]:
+    return {w for w in normalize(text).split() if w not in STOP_WORDS and len(w) > 1}
+
+
+def question_id(q: dict) -> str:
+    key = normalize(q["q"]) + "|" + normalize(q["answers"][0])
+    return hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+
+
+def is_duplicate(candidate: dict, existing: list[dict]) -> bool:
+    """Même bonne réponse et énoncé très proche, ou énoncé quasi identique."""
+    ct = tokens(candidate["q"])
+    ca = normalize(candidate["answers"][0])
+    for other in existing:
+        ot = other.get("_tokens") or tokens(other["q"])
+        if not ct or not ot:
+            continue
+        sim = len(ct & ot) / len(ct | ot)
+        if sim >= 0.8 or (sim >= 0.45 and normalize(other["answers"][0]) == ca):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------------------------
+# Lecture / écriture du dépôt
+# ---------------------------------------------------------------------------------------------
+
+def load_index() -> dict:
+    if INDEX.exists():
+        return json.loads(INDEX.read_text(encoding="utf-8"))
+    return {"version": 1, "updatedAt": "", "categories": [], "batches": [], "removed": [], "total": 0}
+
+
+def load_all_questions(index: dict) -> list[dict]:
+    removed = set(index.get("removed", []))
+    out = []
+    for batch in index.get("batches", []):
+        path = ROOT / batch["file"]
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            out.extend(q for q in data["questions"] if q["id"] not in removed)
+    return out
+
+
+def write_batch(path: Path, questions: list[dict]) -> None:
+    """Une question par ligne : diffs lisibles et suppression facile à la main."""
+    lines = [json.dumps(q, ensure_ascii=False) for q in questions]
+    body = '{"questions": [\n' + ",\n".join(lines) + "\n]}\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+
+
+def write_index(index: dict, all_questions: list[dict]) -> None:
+    index["updatedAt"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    index["categories"] = [{"id": c["id"], "name": c["name"], "icon": c["icon"]} for c in CATEGORIES]
+    index["total"] = len(all_questions)
+    counts: dict[str, int] = {}
+    for q in all_questions:
+        counts[q["cat"]] = counts.get(q["cat"], 0) + 1
+    index["counts"] = dict(sorted(counts.items()))
+    INDEX.write_text(json.dumps(index, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------------------------
+# Fournisseurs d'IA
+# ---------------------------------------------------------------------------------------------
+
+class LlmError(Exception):
+    pass
+
+
+class Provider:
+    name = "?"
+    _last_call = 0.0
+
+    def ask_json(self, prompt: str, schema: dict, temperature: float) -> object:
+        raise NotImplementedError
+
+    def _throttle(self) -> None:
+        wait = MIN_INTERVAL - (time.monotonic() - Provider._last_call)
+        if wait > 0:
+            time.sleep(wait)
+        Provider._last_call = time.monotonic()
+
+    def _post(self, url: str, body: dict, headers: dict) -> dict:
+        data = json.dumps(body).encode("utf-8")
+        delay = 20.0
+        for attempt in range(5):
+            self._throttle()
+            req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", **headers})
+            try:
+                with urllib.request.urlopen(req, timeout=180) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode("utf-8", "replace")[:300]
+                if e.code in (429, 500, 502, 503, 504) and attempt < 4:
+                    print(f"  [{self.name}] HTTP {e.code}, nouvel essai dans {delay:.0f} s", flush=True)
+                    time.sleep(delay)
+                    delay *= 2
+                    continue
+                raise LlmError(f"{self.name} HTTP {e.code}: {detail}") from e
+            except (urllib.error.URLError, TimeoutError) as e:
+                if attempt < 4:
+                    time.sleep(delay)
+                    continue
+                raise LlmError(f"{self.name}: {e}") from e
+        raise LlmError(f"{self.name}: échec après plusieurs essais")
+
+
+def _strip_fences(text: str) -> str:
+    text = text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    return text
+
+
+class Gemini(Provider):
+    name = "gemini"
+
+    def __init__(self, key: str):
+        self.key = key
+        self.model = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
+
+    def ask_json(self, prompt, schema, temperature):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+        body = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "temperature": temperature,
+                "responseMimeType": "application/json",
+                "responseSchema": schema,
+            },
+        }
+        resp = self._post(url, body, {"x-goog-api-key": self.key})
+        try:
+            parts = resp["candidates"][0]["content"]["parts"]
+            text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+            return json.loads(_strip_fences(text))
+        except (KeyError, IndexError, json.JSONDecodeError) as e:
+            raise LlmError(f"gemini: réponse illisible ({e}): {str(resp)[:300]}") from e
+
+
+class Mistral(Provider):
+    name = "mistral"
+
+    def __init__(self, key: str):
+        self.key = key
+        self.model = os.environ.get("MISTRAL_MODEL", "mistral-small-latest")
+
+    def ask_json(self, prompt, schema, temperature):
+        body = {
+            "model": self.model,
+            "temperature": temperature,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {
+                    "role": "user",
+                    "content": prompt + "\n\nRéponds uniquement par un objet JSON conforme à ce schéma :\n"
+                    + json.dumps(schema, ensure_ascii=False),
+                }
+            ],
+        }
+        resp = self._post("https://api.mistral.ai/v1/chat/completions", body, {"Authorization": f"Bearer {self.key}"})
+        try:
+            return json.loads(_strip_fences(resp["choices"][0]["message"]["content"]))
+        except (KeyError, IndexError, json.JSONDecodeError) as e:
+            raise LlmError(f"mistral: réponse illisible ({e}): {str(resp)[:300]}") from e
+
+
+class Fake(Provider):
+    """Fournisseur factice : teste la mécanique sans clé ni réseau."""
+
+    name = "fake"
+    counter = 0
+
+    def ask_json(self, prompt, schema, temperature):
+        if "verdicts" in json.dumps(schema):
+            items = re.findall(r"^#(\d+) ", prompt, flags=re.M)
+            # Répond « A » à tout : seules les questions dont la bonne réponse a été mélangée en A passent.
+            return {"verdicts": [{"n": int(n), "choice": "A", "sure": True, "ambiguous": False} for n in items]}
+        n = int(re.search(r"exactement (\d+) questions", prompt).group(1))
+        out = []
+        for _ in range(n):
+            Fake.counter += 1
+            k = Fake.counter
+            out.append({
+                "q": f"Question factice numéro {k} sur le sujet {random.randint(0, 10**6)} ?",
+                "answers": [f"Bonne {k}", f"Faux A{k}", f"Faux B{k}", f"Faux C{k}"],
+                "difficulty": 1 + k % 3,
+                "fact": f"Anecdote factice {k}.",
+            })
+        return {"questions": out}
+
+
+def make_providers(fake: bool) -> tuple[Provider, Provider]:
+    if fake:
+        return Fake(), Fake()
+    available: list[Provider] = []
+    if os.environ.get("GEMINI_API_KEY"):
+        available.append(Gemini(os.environ["GEMINI_API_KEY"]))
+    if os.environ.get("MISTRAL_API_KEY"):
+        available.append(Mistral(os.environ["MISTRAL_API_KEY"]))
+    if not available:
+        raise SystemExit("Aucune clé : définir GEMINI_API_KEY et/ou MISTRAL_API_KEY (offres gratuites).")
+    generator = available[0]
+    verifier = available[1] if len(available) > 1 else available[0]
+    return generator, verifier
+
+
+# ---------------------------------------------------------------------------------------------
+# Génération et vérification
+# ---------------------------------------------------------------------------------------------
+
+GEN_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "questions": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "q": {"type": "STRING"},
+                    "answers": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "difficulty": {"type": "INTEGER"},
+                    "fact": {"type": "STRING"},
+                },
+                "required": ["q", "answers", "difficulty", "fact"],
+            },
+        }
+    },
+    "required": ["questions"],
+}
+
+VERIFY_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "verdicts": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "n": {"type": "INTEGER"},
+                    "choice": {"type": "STRING"},
+                    "sure": {"type": "BOOLEAN"},
+                    "ambiguous": {"type": "BOOLEAN"},
+                },
+                "required": ["n", "choice", "sure", "ambiguous"],
+            },
+        }
+    },
+    "required": ["verdicts"],
+}
+
+
+def generation_prompt(cat: dict, theme: str, count: int, avoid: list[str]) -> str:
+    per_level = [count // 3 + (1 if i < count % 3 else 0) for i in range(3)]
+    avoid_text = "\n".join(f"- {q}" for q in avoid) if avoid else "(aucune)"
+    return f"""Tu écris des questions pour un jeu de quiz familial joué sur une télévision, en français.
+
+Catégorie : {cat["name"]}
+Sous-thème imposé : {theme}
+{KIDS_DIFFICULTY_TEXT if cat.get("kids") else DIFFICULTY_TEXT}
+
+Écris exactement {count} questions : {per_level[0]} de niveau 1, {per_level[1]} de niveau 2, {per_level[2]} de niveau 3.
+
+Règles :
+- QCM à 4 réponses ; "answers" contient la BONNE réponse en PREMIER, puis 3 mauvaises réponses plausibles du même type
+  (mêmes unités, même ordre de grandeur, même genre de nom), toutes différentes.
+- Une seule réponse correcte, sans ambiguïté, vérifiable dans une encyclopédie. Pas d'opinion ni de « meilleur ».
+- Faits intemporels : rien qui dépende de l'actualité ou puisse changer (records en cours, tenants du titre actuels,
+  populations exactes, dirigeants actuels). Les dates et palmarès passés sont acceptés.
+- Ne jamais révéler la réponse dans l'énoncé. Pas de « Laquelle de ces propositions… » ni de « Toutes ces réponses ».
+- Énoncé de {MAX_QUESTION_LEN} caractères maximum ; chaque réponse de {MAX_ANSWER_LEN} caractères maximum.
+- "fact" : une anecdote courte et exacte (1 à 2 phrases, {MAX_FACT_LEN} caractères maximum) qui complète la réponse.
+- Orthographe et accents français corrects. Questions variées : pas deux fois le même fait.
+
+Questions déjà dans le jeu, à NE PAS reproduire ni reformuler :
+{avoid_text}
+"""
+
+
+def verification_prompt(items: list[tuple[int, dict, list[str]]]) -> str:
+    blocks = []
+    for n, q, shuffled in items:
+        choices = "  ".join(f"{letter}) {a}" for letter, a in zip("ABCD", shuffled))
+        blocks.append(f"#{n} {q['q']}\n   {choices}")
+    return (
+        "Tu es l'arbitre d'un jeu de quiz. Pour chaque question, donne la lettre de la seule bonne réponse.\n"
+        "- \"sure\" : true seulement si tu es certain que c'est exact (fait vérifiable).\n"
+        "- \"ambiguous\" : true si plusieurs réponses peuvent être défendues, si la question est mal posée, "
+        "si elle dépend de l'actualité, ou si aucune réponse n'est juste.\n\n"
+        + "\n\n".join(blocks)
+    )
+
+
+def clean_candidate(raw: dict, cat_id: str) -> dict | None:
+    try:
+        q = " ".join(str(raw["q"]).split())
+        answers = [" ".join(str(a).split()) for a in raw["answers"]]
+        diff = int(raw["difficulty"])
+        fact = " ".join(str(raw.get("fact", "")).split())
+    except (KeyError, TypeError, ValueError):
+        return None
+    if len(answers) != 4 or diff not in (1, 2, 3):
+        return None
+    if not q or len(q) > MAX_QUESTION_LEN or any(not a or len(a) > MAX_ANSWER_LEN for a in answers):
+        return None
+    if len({normalize(a) for a in answers}) != 4:
+        return None
+    if normalize(answers[0]) and re.search(r"\b" + re.escape(normalize(answers[0])) + r"\b", normalize(q)) \
+            and len(normalize(answers[0])) > 3:
+        return None  # la réponse apparaît dans l'énoncé
+    if len(fact) > MAX_FACT_LEN:
+        fact = fact[: MAX_FACT_LEN - 1].rsplit(" ", 1)[0] + "…"
+    item = {"id": "", "cat": cat_id, "diff": diff, "q": q, "answers": answers, "fact": fact}
+    item["id"] = question_id(item)
+    return item
+
+
+def verify(verifier: Provider, candidates: list[dict]) -> list[dict]:
+    if not candidates:
+        return []
+    items = []
+    for n, q in enumerate(candidates, start=1):
+        shuffled = q["answers"][:]
+        random.shuffle(shuffled)
+        items.append((n, q, shuffled))
+    result = verifier.ask_json(verification_prompt(items), VERIFY_SCHEMA, temperature=0.0)
+    verdicts = {int(v.get("n", -1)): v for v in result.get("verdicts", []) if isinstance(v, dict)}
+    kept = []
+    for n, q, shuffled in items:
+        v = verdicts.get(n)
+        if not v:
+            continue
+        letter = str(v.get("choice", "")).strip().upper()[:1]
+        if letter not in "ABCD" or not letter:
+            continue
+        if shuffled["ABCD".index(letter)] == q["answers"][0] and v.get("sure") and not v.get("ambiguous"):
+            kept.append(q)
+    return kept
+
+
+def run(args) -> int:
+    random.seed()
+    generator, verifier = make_providers(args.fake)
+    print(f"Génération : {generator.name} · vérification : {verifier.name}", flush=True)
+
+    index = load_index()
+    existing = load_all_questions(index)
+    for q in existing:
+        q["_tokens"] = tokens(q["q"])
+    known_ids = {q["id"] for q in existing} | set(index.get("removed", []))
+    by_cat: dict[str, list[dict]] = {}
+    for q in existing:
+        by_cat.setdefault(q["cat"], []).append(q)
+
+    cat_ids = [c.strip() for c in args.categories.split(",") if c.strip()] if args.categories else list(BY_ID)
+    unknown = [c for c in cat_ids if c not in BY_ID]
+    if unknown:
+        raise SystemExit(f"Catégories inconnues : {unknown}")
+
+    added: list[dict] = []
+    stats = {"proposées": 0, "invalides": 0, "doublons": 0, "rejetées": 0, "gardées": 0}
+    for _ in range(args.rounds):
+        for cat_id in cat_ids:
+            cat = BY_ID[cat_id]
+            theme = random.choice(cat["themes"])
+            pool = by_cat.get(cat_id, [])
+            avoid = [q["q"] for q in random.sample(pool, min(len(pool), args.avoid))]
+            print(f"- {cat['name']} / {theme}", flush=True)
+            try:
+                raw = generator.ask_json(generation_prompt(cat, theme, args.per_category, avoid), GEN_SCHEMA, 0.9)
+            except LlmError as e:
+                print(f"  génération impossible : {e}", flush=True)
+                continue
+            raw_list = raw.get("questions", []) if isinstance(raw, dict) else []
+            stats["proposées"] += len(raw_list)
+            candidates = []
+            for r in raw_list:
+                c = clean_candidate(r, cat_id) if isinstance(r, dict) else None
+                if c is None:
+                    stats["invalides"] += 1
+                    continue
+                if c["id"] in known_ids or is_duplicate(c, pool + candidates):
+                    stats["doublons"] += 1
+                    continue
+                c["_tokens"] = tokens(c["q"])
+                candidates.append(c)
+            try:
+                kept = verify(verifier, candidates)
+            except LlmError as e:
+                print(f"  vérification impossible, questions écartées : {e}", flush=True)
+                kept = []
+            stats["rejetées"] += len(candidates) - len(kept)
+            stats["gardées"] += len(kept)
+            print(f"  {len(raw_list)} proposées, {len(candidates)} nouvelles, {len(kept)} validées", flush=True)
+            for q in kept:
+                known_ids.add(q["id"])
+                pool.append(q)
+                added.append(q)
+            by_cat[cat_id] = pool
+
+    print("Bilan : " + ", ".join(f"{k} {v}" for k, v in stats.items()), flush=True)
+    if not added:
+        print("Aucune nouvelle question.")
+        return 0 if stats["proposées"] or args.fake else 1
+
+    def public(q: dict) -> dict:
+        return {k: v for k, v in q.items() if not k.startswith("_")}
+
+    today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    rel = f"batches/{today}.json"
+    path = ROOT / rel
+    current = json.loads(path.read_text(encoding="utf-8"))["questions"] if path.exists() else []
+    write_batch(path, current + [public(q) for q in added])
+    batches = [b for b in index.get("batches", []) if b["file"] != rel]
+    batches.append({"file": rel, "count": len(current) + len(added)})
+    index["batches"] = batches
+    write_index(index, existing + added)
+    print(f"{len(added)} questions ajoutées dans {rel} (total {index['total']}).")
+    return 0
+
+
+def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--per-category", type=int, default=12, help="questions demandées par catégorie et par tour")
+    p.add_argument("--rounds", type=int, default=1, help="nombre de tours sur toutes les catégories")
+    p.add_argument("--categories", default="", help="ids séparés par des virgules (défaut : toutes)")
+    p.add_argument("--avoid", type=int, default=60, help="questions existantes montrées à l'IA pour éviter les redites")
+    p.add_argument("--fake", action="store_true", help="fournisseur factice, sans réseau")
+    return run(p.parse_args())
+
+
+if __name__ == "__main__":
+    sys.exit(main())
