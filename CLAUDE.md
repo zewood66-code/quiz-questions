@@ -12,6 +12,15 @@ Public question pool for the Quiz Party Fire TV app (source: `D:\projet claude\j
   - `AAAA-MM-JJ.json`: questions generated that day.
 - `tools/categories.py`: categories and the sub-themes drawn at random to vary generation. A new category needs no APK. Icons must stay emojis from Unicode 9 or older (the old Fire TV runs Android 7.1).
 - `tools/generate_questions.py`: generation with free LLM tiers (Gemini via `GEMINI_API_KEY`, Mistral via `MISTRAL_API_KEY`). It generates, filters (form, length, answer leaked in the question, duplicates), then asks the other provider (or the same one) to answer each question blind: only questions answered correctly, "sure" and not "ambiguous" are kept. `--fake` tests the pipeline without network.
+- `tools/wikidata_questions.py`: 100%-reliable templated questions from Wikidata (no LLM), written to `batches/wikidata.json`.
+  - Templates: capitals both ways, French department prefectures and numbers, currencies, book authors, painters, film directors (the year is in the question to rule out remakes), chemical symbols both ways.
+  - Ambiguous cases are dropped: several answers, duplicate titles, missing French labels. Labels are read as `fr,mul`, because many items only have a `mul` label.
+  - Difficulty is the fame tercile (sitelinks), averaged with the creator's fame for works.
+  - Distractors come from the same continent, region, era or atomic-number neighbourhood.
+  - Templated questions are dedup-checked only against hand-written and LLM questions, never against each other.
+  - Paintings go through P800 (notable work): the full painting class times out on WDQS.
+  - On Windows, Python's SSL store rejects WDQS here, so it falls back to `curl`.
+  - `.github/workflows/wikidata.yml` reruns it monthly.
 - `.github/workflows/generate.yml`: nightly run (2 rounds × 12 categories × 12 questions asked), commits `index.json` and `batches/`. Without a key secret it only prints a warning.
 
 ## Removing a bad question

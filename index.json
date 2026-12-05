@@ -1,6 +1,6 @@
 {
  "version": 1,
- "updatedAt": "2026-12-05T16:18:03Z",
+ "updatedAt": "2026-12-05T17:32:59Z",
  "categories": [
   {
    "id": "culture",
@@ -67,21 +67,25 @@
   {
    "file": "batches/manuel.json",
    "count": 96
+  },
+  {
+   "file": "batches/wikidata.json",
+   "count": 2052
   }
  ],
  "removed": [],
- "total": 96,
+ "total": 2148,
  "counts": {
-  "arts": 8,
-  "cinema": 8,
-  "culture": 8,
+  "arts": 473,
+  "cinema": 534,
+  "culture": 190,
   "enfants": 8,
-  "france": 8,
+  "france": 296,
   "gastro": 8,
-  "geo": 8,
+  "geo": 364,
   "histoire": 8,
   "musique": 8,
-  "sciences": 8,
+  "sciences": 243,
   "sport": 8,
   "tech": 8
  }
