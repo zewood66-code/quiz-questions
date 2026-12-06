@@ -2,9 +2,12 @@
 """Génère de nouvelles questions de quiz en français avec une IA gratuite et les ajoute au dépôt.
 
 Fournisseurs (offres gratuites) :
-  - Google Gemini   : variable GEMINI_API_KEY  (modèle : GEMINI_MODEL, défaut gemini-flash-latest)
-  - Mistral         : variable MISTRAL_API_KEY (modèle : MISTRAL_MODEL, défaut mistral-small-latest)
-Le premier disponible génère, et la vérification passe de préférence par l'autre (avis indépendant).
+  - Google Gemini   : variable GEMINI_API_KEY  (modèles : GEMINI_MODEL, défaut gemini-flash-latest,
+                      et GEMINI_FALLBACK_MODEL, défaut gemini-flash-lite-latest)
+  - Mistral         : variable MISTRAL_API_KEY (modèle : MISTRAL_MODEL, défaut mistral-small-latest),
+                      utilisé seulement sans clé Gemini : son API n'est plus gratuite (HTTP 402).
+Avec Gemini, le modèle principal génère et l'autre modèle vérifie (avis indépendant) ; chacun
+sert de secours à l'autre quand il est saturé ou à court de quota.
 
 Pipeline pour chaque catégorie :
   1. un sous-thème tiré au hasard + un échantillon de questions existantes à ne pas répéter ;
@@ -210,13 +213,17 @@ def _strip_fences(text: str) -> str:
 class Gemini(Provider):
     name = "gemini"
 
-    def __init__(self, key: str):
+    def __init__(self, key: str, swap: bool = False):
         self.key = key
-        # Modèle principal, puis un modèle plus léger quand le premier est saturé (HTTP 503/429 répétés).
+        # Modèle principal, puis l'autre quand le premier est saturé (HTTP 503/429 répétés).
+        # swap : le vérificateur commence par le modèle léger, pour ne pas se relire lui-même.
         self.models = [
             os.environ.get("GEMINI_MODEL", "gemini-flash-latest"),
             os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-flash-lite-latest"),
         ]
+        if swap:
+            self.models.reverse()
+        self.name = f"gemini ({self.models[0]})"
 
     def ask_json(self, prompt, schema, temperature):
         body = {
@@ -236,11 +243,11 @@ class Gemini(Provider):
             except QuotaExhausted:
                 if i == len(self.models) - 1:
                     raise
-                print(f"  [gemini] quota du jour atteint pour {model}, essai avec {self.models[i + 1]}", flush=True)
+                print(f"  [{self.name}] quota du jour atteint pour {model}, essai avec {self.models[i + 1]}", flush=True)
             except LlmError:
                 if i == len(self.models) - 1:
                     raise
-                print(f"  [gemini] {model} indisponible, essai avec {self.models[i + 1]}", flush=True)
+                print(f"  [{self.name}] {model} indisponible, essai avec {self.models[i + 1]}", flush=True)
         try:
             parts = resp["candidates"][0]["content"]["parts"]
             text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
@@ -305,16 +312,13 @@ class Fake(Provider):
 def make_providers(fake: bool) -> tuple[Provider, Provider]:
     if fake:
         return Fake(), Fake()
-    available: list[Provider] = []
     if os.environ.get("GEMINI_API_KEY"):
-        available.append(Gemini(os.environ["GEMINI_API_KEY"]))
+        key = os.environ["GEMINI_API_KEY"]
+        return Gemini(key), Gemini(key, swap=True)
     if os.environ.get("MISTRAL_API_KEY"):
-        available.append(Mistral(os.environ["MISTRAL_API_KEY"]))
-    if not available:
-        raise SystemExit("Aucune clé : définir GEMINI_API_KEY et/ou MISTRAL_API_KEY (offres gratuites).")
-    generator = available[0]
-    verifier = available[1] if len(available) > 1 else available[0]
-    return generator, verifier
+        mistral = Mistral(os.environ["MISTRAL_API_KEY"])
+        return mistral, mistral
+    raise SystemExit("Aucune clé : définir GEMINI_API_KEY (offre gratuite).")
 
 
 # ---------------------------------------------------------------------------------------------

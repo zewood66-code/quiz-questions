@@ -25,7 +25,6 @@ jobs:
     timeout-minutes: 150
     env:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-      MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
     steps:
       - uses: actions/checkout@v5
 
@@ -35,7 +34,7 @@ jobs:
 
       # Relecture des questions plus anciennes avec le contrôle complet (anecdote, noms propres).
       - name: Relire les anciennes questions
-        if: env.GEMINI_API_KEY != '' || env.MISTRAL_API_KEY != ''
+        if: env.GEMINI_API_KEY != ''
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -44,7 +43,7 @@ jobs:
       # Chaque catégorie est publiée dès qu'elle est prête (--publish) : une coupure ne perd rien.
       # Les catégories les moins fournies passent en premier ; quota du jour atteint = arrêt propre.
       - name: Générer, vérifier et publier au fil de l'eau
-        if: env.GEMINI_API_KEY != '' || env.MISTRAL_API_KEY != ''
+        if: env.GEMINI_API_KEY != ''
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -54,8 +53,8 @@ jobs:
             --categories "${{ github.event.inputs.categories || '' }}"
 
       - name: Aucune clé
-        if: env.GEMINI_API_KEY == '' && env.MISTRAL_API_KEY == ''
-        run: echo "::warning::Ajouter le secret GEMINI_API_KEY (ou MISTRAL_API_KEY) pour générer des questions."
+        if: env.GEMINI_API_KEY == ''
+        run: echo "::warning::Ajouter le secret GEMINI_API_KEY pour générer des questions."
 
       - name: Publier le reste éventuel
         if: always()
