@@ -45,6 +45,10 @@ from categories import BY_ID, CATEGORIES  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 INDEX = ROOT / "index.json"
+# Questions générées dont la vérification par l'AUTRE modèle n'a pas pu se faire (saturé, quota) :
+# on les garde de côté pour la prochaine tâche au lieu de les faire relire par le modèle qui les a écrites.
+PENDING = ROOT / "tools" / "pending.json"
+PENDING_MAX = 300
 BATCHES = ROOT / "batches"
 
 MAX_QUESTION_LEN = 180  # lisible sur une TV en 2-3 lignes
@@ -161,7 +165,11 @@ class Provider:
     name = "?"
     _last_call = 0.0
 
-    def ask_json(self, prompt: str, schema: dict, temperature: float) -> object:
+    # Modèle qui a donné la dernière réponse (pour faire vérifier par un autre modèle).
+    last_model: str | None = None
+
+    def ask_json(self, prompt: str, schema: dict, temperature: float, exclude: str | None = None) -> object:
+        """exclude : modèle à ne pas utiliser (celui qui a écrit les questions à vérifier)."""
         raise NotImplementedError
 
     def _throttle(self) -> None:
@@ -225,7 +233,7 @@ class Gemini(Provider):
             self.models.reverse()
         self.name = f"gemini ({self.models[0]})"
 
-    def ask_json(self, prompt, schema, temperature):
+    def ask_json(self, prompt, schema, temperature, exclude=None):
         body = {
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": {
@@ -235,19 +243,23 @@ class Gemini(Provider):
             },
         }
         resp = None
-        for i, model in enumerate(self.models):
+        models = [m for m in self.models if m != exclude]
+        if not models:
+            raise LlmError(f"{self.name}: aucun modèle autre que {exclude}")
+        for i, model in enumerate(models):
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             try:
                 resp = self._post(url, body, {"x-goog-api-key": self.key}, attempts=3)
+                self.last_model = model
                 break
             except QuotaExhausted:
-                if i == len(self.models) - 1:
+                if i == len(models) - 1:
                     raise
-                print(f"  [{self.name}] quota du jour atteint pour {model}, essai avec {self.models[i + 1]}", flush=True)
+                print(f"  [{self.name}] quota du jour atteint pour {model}, essai avec {models[i + 1]}", flush=True)
             except LlmError:
-                if i == len(self.models) - 1:
+                if i == len(models) - 1:
                     raise
-                print(f"  [{self.name}] {model} indisponible, essai avec {self.models[i + 1]}", flush=True)
+                print(f"  [{self.name}] {model} indisponible, essai avec {models[i + 1]}", flush=True)
         try:
             parts = resp["candidates"][0]["content"]["parts"]
             text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
@@ -263,7 +275,7 @@ class Mistral(Provider):
         self.key = key
         self.model = os.environ.get("MISTRAL_MODEL", "mistral-small-latest")
 
-    def ask_json(self, prompt, schema, temperature):
+    def ask_json(self, prompt, schema, temperature, exclude=None):
         body = {
             "model": self.model,
             "temperature": temperature,
@@ -289,7 +301,7 @@ class Fake(Provider):
     name = "fake"
     counter = 0
 
-    def ask_json(self, prompt, schema, temperature):
+    def ask_json(self, prompt, schema, temperature, exclude=None):
         if "verdicts" in json.dumps(schema):
             items = re.findall(r"^#(\d+) ", prompt, flags=re.M)
             # Répond « A » à tout : seules les questions dont la bonne réponse a été mélangée en A passent.
@@ -441,7 +453,7 @@ def clean_candidate(raw: dict, cat_id: str) -> dict | None:
     return item
 
 
-def verify(verifier: Provider, candidates: list[dict]) -> list[dict]:
+def verify(verifier: Provider, candidates: list[dict], exclude: str | None = None) -> list[dict]:
     if not candidates:
         return []
     items = []
@@ -449,7 +461,7 @@ def verify(verifier: Provider, candidates: list[dict]) -> list[dict]:
         shuffled = q["answers"][:]
         random.shuffle(shuffled)
         items.append((n, q, shuffled))
-    result = verifier.ask_json(verification_prompt(items), VERIFY_SCHEMA, temperature=0.0)
+    result = verifier.ask_json(verification_prompt(items), VERIFY_SCHEMA, temperature=0.0, exclude=exclude)
     verdicts = {int(v.get("n", -1)): v for v in result.get("verdicts", []) if isinstance(v, dict)}
     kept = []
     for n, q, shuffled in items:
@@ -463,6 +475,26 @@ def verify(verifier: Provider, candidates: list[dict]) -> list[dict]:
         if right and v.get("sure") and not v.get("ambiguous") and v.get("fact_ok", True) and v.get("names_ok", True):
             kept.append(q)
     return kept
+
+
+def load_pending() -> list[dict]:
+    """[{"gen": modèle qui a écrit la question, "q": question}, ...]"""
+    if not PENDING.exists():
+        return []
+    try:
+        return json.loads(PENDING.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return []
+
+
+def write_pending(pending: list[dict]) -> None:
+    lines = [json.dumps(p, ensure_ascii=False) for p in pending]
+    PENDING.write_text("[\n" + ",\n".join(lines) + ("\n" if lines else "") + "]\n", encoding="utf-8")
+
+
+def set_aside(pending: list[dict], gen: str | None, candidates: list[dict]) -> None:
+    pending.extend({"gen": gen, "q": {k: v for k, v in q.items() if not k.startswith("_")}} for q in candidates)
+    write_pending(pending)
 
 
 def run(args) -> int:
@@ -485,7 +517,40 @@ def run(args) -> int:
         raise SystemExit(f"Catégories inconnues : {unknown}")
 
     added: list[dict] = []
-    stats = {"proposées": 0, "invalides": 0, "doublons": 0, "rejetées": 0, "gardées": 0}
+    stats = {"proposées": 0, "invalides": 0, "doublons": 0, "rejetées": 0, "gardées": 0, "de côté": 0}
+
+    # D'abord les questions mises de côté la dernière fois, relues par l'autre modèle que leur auteur.
+    pending = load_pending()
+    if not PENDING.exists():
+        write_pending([])  # le fichier doit exister : il est publié avec les lots
+    if pending:
+        print(f"{len(pending)} question(s) de côté à vérifier", flush=True)
+        still: list[dict] = []
+        for gen in sorted({p.get("gen") or "" for p in pending}):
+            group = [p["q"] for p in pending if (p.get("gen") or "") == gen]
+            for start in range(0, len(group), 12):
+                chunk = [q for q in group[start:start + 12] if q["id"] not in known_ids]
+                try:
+                    kept = verify(verifier, chunk, exclude=gen or None) if chunk else []
+                except LlmError as e:  # quota ou modèle saturé : elles attendront encore
+                    print(f"  vérification encore impossible : {e}", flush=True)
+                    still += [{"gen": gen or None, "q": q} for q in chunk]
+                    continue
+                stats["rejetées"] += len(chunk) - len(kept)
+                stats["gardées"] += len(kept)
+                for q in kept:
+                    q["_tokens"] = tokens(q["q"])
+                    known_ids.add(q["id"])
+                    by_cat.setdefault(q["cat"], []).append(q)
+                    added.append(q)
+                if kept:
+                    save(index, existing, added, kept)
+        write_pending(still)
+        pending = still
+        if args.publish:
+            publish("Questions mises de côté vérifiées",
+                    paths=("index.json", "batches", "tools/audited.txt", "tools/pending.json"))
+    known_ids |= {p["q"]["id"] for p in pending}
     steps = args.rounds * len(cat_ids)
     fixed_order = [c for _ in range(args.rounds) for c in cat_ids]
     for step in range(steps):
@@ -500,7 +565,11 @@ def run(args) -> int:
         avoid = [q["q"] for q in random.sample(pool, min(len(pool), args.avoid))]
         print(f"- [{step + 1}/{steps}] {cat['name']} ({len(pool)} questions) / {theme}", flush=True)
         try:
+            if len(pending) >= PENDING_MAX:
+                print(f"  {len(pending)} questions déjà de côté : arrêt, la suite au prochain passage.", flush=True)
+                break
             raw = generator.ask_json(generation_prompt(cat, theme, args.per_category, avoid), GEN_SCHEMA, 0.9)
+            gen_model = generator.last_model
         except QuotaExhausted as e:
             print(f"  {e} : arrêt, la suite au prochain passage.", flush=True)
             break
@@ -515,19 +584,23 @@ def run(args) -> int:
             if c is None:
                 stats["invalides"] += 1
                 continue
-            if c["id"] in known_ids or is_duplicate(c, pool + candidates):
+            if c["id"] in known_ids or is_duplicate(c, pool + candidates + [p["q"] for p in pending if p["q"]["cat"] == cat_id]):
                 stats["doublons"] += 1
                 continue
             c["_tokens"] = tokens(c["q"])
             candidates.append(c)
+        # Vérification par l'autre modèle que celui qui a écrit (jamais d'auto-relecture) ;
+        # s'il est saturé ou à court de quota, les questions attendent la prochaine tâche.
         try:
-            kept = verify(verifier, candidates)
-        except QuotaExhausted as e:
-            print(f"  {e} : arrêt, la suite au prochain passage.", flush=True)
-            break
+            kept = verify(verifier, candidates, exclude=gen_model)
         except LlmError as e:
-            print(f"  vérification impossible, questions écartées : {e}", flush=True)
-            kept = []
+            print(f"  vérification impossible, {len(candidates)} question(s) mises de côté : {e}", flush=True)
+            set_aside(pending, gen_model, candidates)
+            stats["de côté"] += len(candidates)
+            known_ids |= {q["id"] for q in candidates}
+            if args.publish:
+                publish(f"Questions de côté : +{len(candidates)} {cat['name']}", paths=("tools/pending.json",))
+            continue
         stats["rejetées"] += len(candidates) - len(kept)
         stats["gardées"] += len(kept)
         print(f"  {len(raw_list)} proposées, {len(candidates)} nouvelles, {len(kept)} validées", flush=True)
@@ -540,7 +613,8 @@ def run(args) -> int:
         if kept:
             save(index, existing, added, kept)
             if args.publish:
-                publish(f"Questions : +{len(kept)} {cat['name']}", paths=("index.json", "batches", "tools/audited.txt"))
+                publish(f"Questions : +{len(kept)} {cat['name']}",
+                        paths=("index.json", "batches", "tools/audited.txt", "tools/pending.json"))
 
     print("Bilan : " + ", ".join(f"{k} {v}" for k, v in stats.items()), flush=True)
     if not added:

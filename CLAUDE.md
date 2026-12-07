@@ -12,6 +12,7 @@ Public question pool for the Quiz Party Fire TV app (source: `D:\projet claude\j
   - `AAAA-MM-JJ.json`: questions generated that day.
 - `tools/categories.py`: categories and the sub-themes drawn at random to vary generation. A new category needs no APK. Icons must stay emojis from Unicode 9 or older (the old Fire TV runs Android 7.1).
 - `tools/generate_questions.py`: generation with the free Gemini tier (`GEMINI_API_KEY`). `gemini-flash-latest` generates and `gemini-flash-lite-latest` verifies, each one standing in for the other when saturated or out of quota. It generates, filters (form, length, answer leaked in the question, duplicates), then asks the verifier to answer each question blind: only questions answered correctly, "sure" and not "ambiguous" are kept. `--fake` tests the pipeline without network.
+  - A question is never verified by the model that wrote it (`exclude=` in `ask_json`, `last_model`). When the other model is saturated or out of quota, the questions go to `tools/pending.json` (`{"gen", "q"}`), which is verified first at the next run. Generation stops when 300 questions are waiting.
   - Mistral is used only when there is no Gemini key: on 2026-12-05 its API answered HTTP 402 (`billing_no_api_budget_configured`) to a free account, so it is no longer free. The workflow no longer passes `MISTRAL_API_KEY`.
 - `tools/wikidata_questions.py`: 100%-reliable templated questions from Wikidata (no LLM), written to `batches/wikidata.json`.
   - Templates: capitals both ways, French department prefectures and numbers, currencies, book authors, painters, film directors (the year is in the question to rule out remakes), chemical symbols both ways.
@@ -36,7 +37,9 @@ Public question pool for the Quiz Party Fire TV app (source: `D:\projet claude\j
 
 ## Removing a bad question
 
-Delete its line from the batch, fix the batch `count` in `index.json`, and add its id to `removed` (devices that already imported it delete it on their next sync, and the generator will never re-add it).
+`python tools/remove_questions.py <id>… | signalees.jsonl [--dry-run]` deletes the lines from their batches, fixes `count`/`rev`/`total`, and adds the ids to `removed`. Devices that already imported the questions delete them on their next sync, and the generator will never re-add them.
+
+The app's 🚩 Signaler button hides a question on that device only, and appends it to `/sdcard/Android/data/com.quizparty.tv/files/signalees.jsonl`. Pull that file with adb (no root needed), check the questions, remove them with the tool, then delete the file on the device.
 
 ## Commands
 
