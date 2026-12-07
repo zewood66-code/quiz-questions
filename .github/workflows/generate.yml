@@ -2,7 +2,12 @@ name: Nouvelles questions
 
 on:
   schedule:
-    - cron: "17 3 * * *"   # chaque nuit (UTC)
+    # GitHub retarde souvent les tâches planifiées de plusieurs heures : trois déclenchements,
+    # dont deux juste après la remise à zéro du quota Gemini (minuit à Los Angeles = 8 h UTC),
+    # quand les serveurs de Gemini sont peu chargés. Une tâche lancée quota épuisé s'arrête aussitôt.
+    - cron: "17 3 * * *"
+    - cron: "23 8 * * *"
+    - cron: "41 10 * * *"
   workflow_dispatch:
     inputs:
       rounds:
