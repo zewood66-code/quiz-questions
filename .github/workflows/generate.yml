@@ -53,7 +53,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           python tools/generate_questions.py --publish \
-            --per-category 12 \
+            --per-category 20 \
             --rounds "${{ github.event.inputs.rounds || '2' }}" \
             --categories "${{ github.event.inputs.categories || '' }}"
 

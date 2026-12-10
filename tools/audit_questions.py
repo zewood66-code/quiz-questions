@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from generate_questions import (  # noqa: E402
-    ROOT, LlmError, QuotaExhausted, load_all_questions, load_index, make_providers, publish, verify, write_batch,
+    ROOT, VERIFY_CHUNK, LlmError, QuotaExhausted, load_all_questions, load_index, make_providers, publish, verify, write_batch,
     write_index,
 )
 
@@ -50,8 +50,8 @@ def main() -> int:
     print(f"{len(todo)} questions à relire (vérification : {verifier.name})", flush=True)
 
     removed_total = 0
-    for start in range(0, len(todo), 10):
-        chunk = todo[start:start + 10]
+    for start in range(0, len(todo), VERIFY_CHUNK):
+        chunk = todo[start:start + VERIFY_CHUNK]
         try:
             kept = verify(verifier, [q for _, q in chunk])
         except QuotaExhausted as e:

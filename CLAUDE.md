@@ -11,8 +11,10 @@ Public question pool for the Quiz Party Fire TV app (source: `D:\projet claude\j
   - `manuel.json`: hand-written questions, added with `tools/add_manual.py`.
   - `AAAA-MM-JJ.json`: questions generated that day.
 - `tools/categories.py`: categories and the sub-themes drawn at random to vary generation. A new category needs no APK. Icons must stay emojis from Unicode 9 or older (the old Fire TV runs Android 7.1).
-- `tools/generate_questions.py`: generation with the free Gemini tier (`GEMINI_API_KEY`). `gemini-flash-latest` generates and `gemini-flash-lite-latest` verifies, each one standing in for the other when saturated or out of quota. It generates, filters (form, length, answer leaked in the question, duplicates), then asks the verifier to answer each question blind: only questions answered correctly, "sure" and not "ambiguous" are kept. `--fake` tests the pipeline without network.
-  - A question is never verified by the model that wrote it (`exclude=` in `ask_json`, `last_model`). When the other model is saturated or out of quota, the questions go to `tools/pending.json` (`{"gen", "q"}`), which is verified first at the next run. Generation stops when 300 questions are waiting.
+- `tools/generate_questions.py`: generation with the free Gemini tier (`GEMINI_API_KEY`). `gemini-flash-latest` generates and `gemini-flash-lite-latest` verifies (falling back to flash for questions flash-lite wrote). It generates, filters (form, length, answer leaked in the question, duplicates), then asks the verifier to answer each question blind: only questions answered correctly, "sure" and not "ambiguous" are kept. `--fake` tests the pipeline without network.
+  - A question is never verified by the model that wrote it (`exclude=` in `ask_json`, `last_model`).
+  - The free tier counts calls, not questions, so every generated question goes to the queue `tools/pending.json` (`{"gen", "q"}`) and is verified in chunks of `VERIFY_CHUNK` (30) per call. Whatever is left unverified (quota, saturation) waits for the next run and goes first. Generation stops when 300 questions are waiting.
+  - The generator uses `gemini-flash-latest` only (`single=True`) and stops at its daily quota. Falling back to flash-lite used to burn the verifier's quota and write questions only the exhausted flash model could verify (on 2026-12-10 the 306 waiting questions all came from flash-lite).
   - Mistral is used only when there is no Gemini key: on 2026-12-05 its API answered HTTP 402 (`billing_no_api_budget_configured`) to a free account, so it is no longer free. The workflow no longer passes `MISTRAL_API_KEY`.
 - `tools/wikidata_questions.py`: 100%-reliable templated questions from Wikidata (no LLM), written to `batches/wikidata.json`.
   - Templates: capitals both ways, French department prefectures and numbers, currencies, book authors, painters, film directors (the year is in the question to rule out remakes), chemical symbols both ways.
@@ -23,8 +25,8 @@ Public question pool for the Quiz Party Fire TV app (source: `D:\projet claude\j
   - Paintings go through P800 (notable work): the full painting class times out on WDQS.
   - On Windows, Python's SSL store rejects WDQS here, so it falls back to `curl`.
   - `.github/workflows/wikidata.yml` reruns it monthly.
-- `.github/workflows/generate.yml`: 2 × 12 steps, asking 12 questions per step, scheduled 3 times a day (03:17, 08:23 and 10:41 UTC) because GitHub delays schedules by up to 10 h. Gemini quotas reset at 08:00 UTC and Gemini is overloaded (503) in the US afternoon. Runs never overlap (concurrency group), and one that starts with the quota exhausted stops at once. Without a key secret it only prints a warning.
-  - `--order balance` (the default) picks the category with the fewest questions at each step.
+- `.github/workflows/generate.yml`: 2 × 12 steps, asking 20 questions per step, scheduled 3 times a day (03:17, 08:23 and 10:41 UTC) because GitHub delays schedules by up to 10 h. Gemini quotas reset at 08:00 UTC and Gemini is overloaded (503) in the US afternoon. Runs never overlap (concurrency group), and one that starts with the quota exhausted stops at once. Without a key secret it only prints a warning.
+  - `--order balance` (the default) picks the category with the fewest questions at each step, waiting ones included.
   - `--publish` saves and commits/pushes after every category, so a cancelled or timed-out run loses nothing.
   - Calls are spaced 15 s apart. Gemini falls back to `gemini-flash-lite-latest` when the main model keeps answering 503/429.
   - When the daily quota is exhausted, the run stops cleanly and resumes the next night.

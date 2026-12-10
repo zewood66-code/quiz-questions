@@ -49,6 +49,8 @@ INDEX = ROOT / "index.json"
 # on les garde de côté pour la prochaine tâche au lieu de les faire relire par le modèle qui les a écrites.
 PENDING = ROOT / "tools" / "pending.json"
 PENDING_MAX = 300
+# Questions jugées en un seul appel : le quota gratuit compte les appels, pas les questions.
+VERIFY_CHUNK = int(os.environ.get("VERIFY_CHUNK", "30"))
 BATCHES = ROOT / "batches"
 
 MAX_QUESTION_LEN = 180  # lisible sur une TV en 2-3 lignes
@@ -221,16 +223,21 @@ def _strip_fences(text: str) -> str:
 class Gemini(Provider):
     name = "gemini"
 
-    def __init__(self, key: str, swap: bool = False):
+    def __init__(self, key: str, swap: bool = False, single: bool = False):
         self.key = key
         # Modèle principal, puis l'autre quand le premier est saturé (HTTP 503/429 répétés).
         # swap : le vérificateur commence par le modèle léger, pour ne pas se relire lui-même.
+        # single : le générateur n'utilise que le modèle principal. S'il se rabattait sur le modèle
+        # léger, il userait le quota du vérificateur et écrirait des questions que seul le modèle
+        # principal, déjà épuisé, pourrait vérifier : elles finiraient toutes de côté.
         self.models = [
             os.environ.get("GEMINI_MODEL", "gemini-flash-latest"),
             os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-flash-lite-latest"),
         ]
         if swap:
             self.models.reverse()
+        if single:
+            self.models = self.models[:1]
         self.name = f"gemini ({self.models[0]})"
 
     def ask_json(self, prompt, schema, temperature, exclude=None):
@@ -252,13 +259,13 @@ class Gemini(Provider):
                 resp = self._post(url, body, {"x-goog-api-key": self.key}, attempts=3)
                 self.last_model = model
                 break
-            except QuotaExhausted:
+            except QuotaExhausted as e:
                 if i == len(models) - 1:
-                    raise
+                    raise QuotaExhausted(f"gemini ({model}) : quota du jour atteint") from e
                 print(f"  [{self.name}] quota du jour atteint pour {model}, essai avec {models[i + 1]}", flush=True)
-            except LlmError:
+            except LlmError as e:
                 if i == len(models) - 1:
-                    raise
+                    raise LlmError(f"gemini ({model}) : {e}") from e
                 print(f"  [{self.name}] {model} indisponible, essai avec {models[i + 1]}", flush=True)
         try:
             parts = resp["candidates"][0]["content"]["parts"]
@@ -326,7 +333,7 @@ def make_providers(fake: bool) -> tuple[Provider, Provider]:
         return Fake(), Fake()
     if os.environ.get("GEMINI_API_KEY"):
         key = os.environ["GEMINI_API_KEY"]
-        return Gemini(key), Gemini(key, swap=True)
+        return Gemini(key, single=True), Gemini(key, swap=True)
     if os.environ.get("MISTRAL_API_KEY"):
         mistral = Mistral(os.environ["MISTRAL_API_KEY"])
         return mistral, mistral
@@ -500,7 +507,8 @@ def set_aside(pending: list[dict], gen: str | None, candidates: list[dict]) -> N
 def run(args) -> int:
     random.seed()
     generator, verifier = make_providers(args.fake)
-    print(f"Génération : {generator.name} · vérification : {verifier.name}", flush=True)
+    print(f"Génération : {generator.name} · vérification : {verifier.name} "
+          f"(par paquets de {VERIFY_CHUNK})", flush=True)
 
     index = load_index()
     existing = load_all_questions(index)
@@ -517,27 +525,42 @@ def run(args) -> int:
         raise SystemExit(f"Catégories inconnues : {unknown}")
 
     added: list[dict] = []
-    stats = {"proposées": 0, "invalides": 0, "doublons": 0, "rejetées": 0, "gardées": 0, "de côté": 0}
+    stats = {"proposées": 0, "invalides": 0, "doublons": 0, "rejetées": 0, "gardées": 0, "en attente": 0}
 
-    # D'abord les questions mises de côté la dernière fois, relues par l'autre modèle que leur auteur.
+    # File d'attente : toute question générée y passe, puis l'autre modèle que son auteur la juge
+    # par paquets de VERIFY_CHUNK. Ce qui n'a pas pu être jugé (quota, saturation) y reste pour la
+    # prochaine tâche, et passe en premier.
     pending = load_pending()
     if not PENDING.exists():
         write_pending([])  # le fichier doit exister : il est publié avec les lots
     if pending:
-        print(f"{len(pending)} question(s) de côté à vérifier", flush=True)
-        still: list[dict] = []
+        print(f"{len(pending)} question(s) en attente de vérification", flush=True)
+    blocked: set[str] = set()  # auteurs dont le vérificateur est à court de quota pour la journée
+
+    def drain(force: bool) -> None:
+        """Vérifie les paquets complets (tous les paquets si force)."""
         for gen in sorted({p.get("gen") or "" for p in pending}):
-            group = [p["q"] for p in pending if (p.get("gen") or "") == gen]
-            for start in range(0, len(group), 12):
-                chunk = [q for q in group[start:start + 12] if q["id"] not in known_ids]
+            while gen not in blocked:
+                group = [p for p in pending if (p.get("gen") or "") == gen]
+                if not group or (len(group) < VERIFY_CHUNK and not force):
+                    break
+                chunk = group[:VERIFY_CHUNK]
+                todo = [p["q"] for p in chunk if p["q"]["id"] not in known_ids]
                 try:
-                    kept = verify(verifier, chunk, exclude=gen or None) if chunk else []
-                except LlmError as e:  # quota ou modèle saturé : elles attendront encore
-                    print(f"  vérification encore impossible : {e}", flush=True)
-                    still += [{"gen": gen or None, "q": q} for q in chunk]
-                    continue
-                stats["rejetées"] += len(chunk) - len(kept)
+                    kept = verify(verifier, todo, exclude=gen or None) if todo else []
+                except QuotaExhausted as e:
+                    print(f"  vérification remise à plus tard : {e}", flush=True)
+                    blocked.add(gen)
+                    break
+                except LlmError as e:  # saturation passagère : on réessaiera après la prochaine génération
+                    print(f"  vérification impossible pour l'instant : {e}", flush=True)
+                    break
+                done = {id(p) for p in chunk}
+                pending[:] = [p for p in pending if id(p) not in done]
+                write_pending(pending)
+                stats["rejetées"] += len(todo) - len(kept)
                 stats["gardées"] += len(kept)
+                print(f"  {len(todo)} vérifiées, {len(kept)} gardées", flush=True)
                 for q in kept:
                     q["_tokens"] = tokens(q["q"])
                     known_ids.add(q["id"])
@@ -545,18 +568,27 @@ def run(args) -> int:
                     added.append(q)
                 if kept:
                     save(index, existing, added, kept)
-        write_pending(still)
-        pending = still
-        if args.publish:
-            publish("Questions mises de côté vérifiées",
-                    paths=("index.json", "batches", "tools/audited.txt", "tools/pending.json"))
-    known_ids |= {p["q"]["id"] for p in pending}
+                if args.publish:
+                    cats = sorted({BY_ID[q["cat"]]["name"] for q in kept if q["cat"] in BY_ID})
+                    publish(f"Questions : +{len(kept)} ({', '.join(cats)})" if kept else "Questions en attente vérifiées",
+                            paths=("index.json", "batches", "tools/audited.txt", "tools/pending.json"))
+
+    drain(force=False)
+
+    def waiting(cat_id: str) -> list[dict]:
+        return [p["q"] for p in pending if p["q"]["cat"] == cat_id]
+
     steps = args.rounds * len(cat_ids)
     fixed_order = [c for _ in range(args.rounds) for c in cat_ids]
+    quota_stop = False
     for step in range(steps):
+        if len(pending) >= PENDING_MAX:
+            print(f"  {len(pending)} questions déjà en attente : arrêt, la suite au prochain passage.", flush=True)
+            break
         if args.order == "balance":
-            # La catégorie la moins fournie d'abord (à égalité, au hasard) : musique et sport avant le cinéma.
-            cat_id = min(cat_ids, key=lambda c: (len(by_cat.get(c, [])), random.random()))
+            # La catégorie la moins fournie d'abord, questions en attente comprises (sinon la même
+            # catégorie est tirée en boucle tant que ses questions attendent) ; à égalité, au hasard.
+            cat_id = min(cat_ids, key=lambda c: (len(by_cat.get(c, [])) + len(waiting(c)), random.random()))
         else:
             cat_id = fixed_order[step]
         cat = BY_ID[cat_id]
@@ -565,13 +597,11 @@ def run(args) -> int:
         avoid = [q["q"] for q in random.sample(pool, min(len(pool), args.avoid))]
         print(f"- [{step + 1}/{steps}] {cat['name']} ({len(pool)} questions) / {theme}", flush=True)
         try:
-            if len(pending) >= PENDING_MAX:
-                print(f"  {len(pending)} questions déjà de côté : arrêt, la suite au prochain passage.", flush=True)
-                break
             raw = generator.ask_json(generation_prompt(cat, theme, args.per_category, avoid), GEN_SCHEMA, 0.9)
             gen_model = generator.last_model
         except QuotaExhausted as e:
-            print(f"  {e} : arrêt, la suite au prochain passage.", flush=True)
+            print(f"  {e} : fin de la génération pour aujourd'hui.", flush=True)
+            quota_stop = True
             break
         except LlmError as e:
             print(f"  génération impossible : {e}", flush=True)
@@ -584,42 +614,26 @@ def run(args) -> int:
             if c is None:
                 stats["invalides"] += 1
                 continue
-            if c["id"] in known_ids or is_duplicate(c, pool + candidates + [p["q"] for p in pending if p["q"]["cat"] == cat_id]):
+            if c["id"] in known_ids or is_duplicate(c, pool + candidates + waiting(cat_id)):
                 stats["doublons"] += 1
                 continue
             c["_tokens"] = tokens(c["q"])
             candidates.append(c)
-        # Vérification par l'autre modèle que celui qui a écrit (jamais d'auto-relecture) ;
-        # s'il est saturé ou à court de quota, les questions attendent la prochaine tâche.
-        try:
-            kept = verify(verifier, candidates, exclude=gen_model)
-        except LlmError as e:
-            print(f"  vérification impossible, {len(candidates)} question(s) mises de côté : {e}", flush=True)
-            set_aside(pending, gen_model, candidates)
-            stats["de côté"] += len(candidates)
-            known_ids |= {q["id"] for q in candidates}
-            if args.publish:
-                publish(f"Questions de côté : +{len(candidates)} {cat['name']}", paths=("tools/pending.json",))
-            continue
-        stats["rejetées"] += len(candidates) - len(kept)
-        stats["gardées"] += len(kept)
-        print(f"  {len(raw_list)} proposées, {len(candidates)} nouvelles, {len(kept)} validées", flush=True)
-        for q in kept:
-            known_ids.add(q["id"])
-            pool.append(q)
-            added.append(q)
-        by_cat[cat_id] = pool
-        # Au fil de l'eau : chaque catégorie est enregistrée (et publiée) dès qu'elle est prête.
-        if kept:
-            save(index, existing, added, kept)
-            if args.publish:
-                publish(f"Questions : +{len(kept)} {cat['name']}",
-                        paths=("index.json", "batches", "tools/audited.txt", "tools/pending.json"))
+        print(f"  {len(raw_list)} proposées, {len(candidates)} nouvelles", flush=True)
+        set_aside(pending, gen_model, candidates)
+        drain(force=False)
+
+    drain(force=True)  # le reste, même en paquet incomplet
+    stats["en attente"] = len(pending)
+    if args.publish:
+        publish("Questions en attente de vérification", paths=("tools/pending.json",))
 
     print("Bilan : " + ", ".join(f"{k} {v}" for k, v in stats.items()), flush=True)
     if not added:
         print("Aucune nouvelle question.")
-        return 0 if stats["proposées"] or args.fake else 1
+        # Échec seulement si rien n'a marché sans raison connue (quota, file pleine).
+        idle = stats["proposées"] or quota_stop or blocked or len(pending) >= PENDING_MAX or args.fake
+        return 0 if idle else 1
     print(f"{len(added)} questions ajoutées (total {index['total']}).")
     return 0
 
@@ -660,7 +674,7 @@ def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--per-category", type=int, default=12, help="questions demandées par catégorie et par tour")
+    p.add_argument("--per-category", type=int, default=20, help="questions demandées par catégorie et par tour")
     p.add_argument("--rounds", type=int, default=1, help="nombre de tours sur toutes les catégories")
     p.add_argument("--categories", default="", help="ids séparés par des virgules (défaut : toutes)")
     p.add_argument("--avoid", type=int, default=60, help="questions existantes montrées à l'IA pour éviter les redites")
