@@ -1,6 +1,6 @@
 {
  "version": 1,
- "updatedAt": "2026-12-13T00:18:09Z",
+ "updatedAt": "2026-12-13T00:19:20Z",
  "categories": [
   {
    "id": "culture",
@@ -116,8 +116,8 @@
   },
   {
    "file": "batches/2026-12-13.json",
-   "count": 30,
-   "rev": 3427250866
+   "count": 57,
+   "rev": 676545890
   }
  ],
  "removed": [
@@ -136,19 +136,19 @@
   "d8d13ba193a3",
   "f5ad374dff2a"
  ],
- "total": 4423,
+ "total": 4450,
  "counts": {
   "arts": 473,
   "cinema": 534,
   "culture": 342,
-  "enfants": 342,
+  "enfants": 350,
   "france": 335,
   "gastro": 351,
   "geo": 364,
   "histoire": 337,
   "musique": 341,
   "sciences": 335,
-  "sport": 333,
+  "sport": 352,
   "tech": 336
  }
 }
