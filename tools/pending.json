@@ -1,5 +1,2 @@
 [
-{"gen": "gemini-flash-latest", "q": {"id": "1d697a2e4e6d", "cat": "geo", "diff": 3, "q": "Quelle grande ville de Nouvelle-Zélande est surnommée « la cité des voiles » ?", "answers": ["Auckland", "Wellington", "Christchurch", "Dunedin"], "fact": "Bordée par deux ports naturels, Auckland détient l'un des taux d'embarcations de plaisance par habitant les plus élevés au monde."}},
-{"gen": "gemini-flash-latest", "q": {"id": "219ad7df58f0", "cat": "geo", "diff": 3, "q": "Quelle ville portuaire d'Allemagne est située au confluent de l'Elbe, de l'Alster et de la Bille ?", "answers": ["Hambourg", "Brême", "Rostock", "Lübeck"], "fact": "Hambourg compte plus de 2 500 ponts, soit davantage que les villes de Venise et Amsterdam réunies."}},
-{"gen": "gemini-flash-latest", "q": {"id": "b57424f0a295", "cat": "geo", "diff": 3, "q": "Quelle grande ville colombienne, située dans la vallée d'Aburrá, est surnommée la « ville du printemps éternel » ?", "answers": ["Medellín", "Cali", "Barranquilla", "Bucaramanga"], "fact": "Grâce à son altitude d'environ 1 500 mètres, Medellín profite d'une température douce et stable tout au long de l'année."}}
 ]
