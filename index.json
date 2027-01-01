@@ -1,6 +1,6 @@
 {
  "version": 1,
- "updatedAt": "2027-01-01T16:50:53Z",
+ "updatedAt": "2027-01-01T18:30:01Z",
  "categories": [
   {
    "id": "culture",
@@ -206,8 +206,8 @@
   },
   {
    "file": "batches/2027-01-01.json",
-   "count": 180,
-   "rev": 3562439193
+   "count": 198,
+   "rev": 3157036178
   }
  ],
  "removed": [
@@ -226,9 +226,9 @@
   "d8d13ba193a3",
   "f5ad374dff2a"
  ],
- "total": 7405,
+ "total": 7423,
  "counts": {
-  "arts": 609,
+  "arts": 627,
   "cinema": 625,
   "culture": 616,
   "enfants": 619,
